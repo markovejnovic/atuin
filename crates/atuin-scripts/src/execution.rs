@@ -75,8 +75,10 @@ pub fn template_variables(script: &Script) -> Result<HashSet<String>> {
 fn script_command(
     program: impl AsRef<OsStr>,
     child_umask: Option<Umask>,
+    stdio: fn() -> Stdio,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
+    cmd.stdin(stdio()).stdout(stdio()).stderr(stdio());
 
     #[cfg(unix)]
     if let Some(mask) = child_umask {
@@ -105,11 +107,28 @@ pub async fn execute_script_interactive(
     execute_script_with_umask(script, shebang, Umask::original()).await
 }
 
-async fn execute_script_with_umask(
+/// Run a script with the caller's standard streams and return its exit code.
+pub async fn execute_script_inherited(
+    script: String,
+    shebang: String,
+) -> Result<i32, Box<dyn std::error::Error + Send + Sync>> {
+    let (mut child, _temp_file) =
+        spawn_script(script, shebang, Umask::original(), Stdio::inherit).await?;
+    match child.wait().await {
+        Ok(status) => Ok(status.code().unwrap_or(-1)),
+        Err(e) => {
+            userio::log::error!("scripts-wait-failed", error = e.to_string());
+            Ok(-1)
+        }
+    }
+}
+
+async fn spawn_script(
     script: String,
     shebang: String,
     child_umask: Option<Umask>,
-) -> Result<ScriptSession, Box<dyn std::error::Error + Send + Sync>> {
+    stdio: fn() -> Stdio,
+) -> Result<(tokio::process::Child, NamedTempFile), Box<dyn std::error::Error + Send + Sync>> {
     // Create a temporary file for the script
     let temp_file = NamedTempFile::new()?;
     let temp_path = temp_file.path().to_path_buf();
@@ -139,16 +158,8 @@ async fn execute_script_with_umask(
         std::fs::set_permissions(&temp_path, perms)?;
     }
 
-    // Store the temp_file to prevent it from being dropped
-    // This ensures it won't be deleted while the script is running
-    let keep_temp_file = temp_file;
-
     debug!("attempting direct script execution");
-    let mut child_result = script_command(&temp_path, child_umask)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let mut child_result = script_command(&temp_path, child_umask, stdio).spawn();
 
     // If direct execution fails, try using the interpreter
     if let Err(e) = &child_result {
@@ -162,7 +173,7 @@ async fn execute_script_with_umask(
         // Parse the interpreter command
         let parts: Vec<&str> = interpreter.split_whitespace().collect();
         if !parts.is_empty() {
-            let mut cmd = script_command(parts[0], child_umask);
+            let mut cmd = script_command(parts[0], child_umask, stdio);
 
             // Add any interpreter args
             for i in parts.iter().skip(1) {
@@ -173,18 +184,21 @@ async fn execute_script_with_umask(
             cmd.arg(&temp_path);
 
             // Try with the interpreter
-            child_result =
-                cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+            child_result = cmd.spawn();
         }
     }
 
-    // If it still fails, return the error
-    let mut child = match child_result {
-        Ok(child) => child,
-        Err(e) => {
-            return Err(format!("Failed to execute script: {e}").into());
-        }
-    };
+    let child = child_result.map_err(|e| format!("Failed to execute script: {e}"))?;
+    Ok((child, temp_file))
+}
+
+async fn execute_script_with_umask(
+    script: String,
+    shebang: String,
+    child_umask: Option<Umask>,
+) -> Result<ScriptSession, Box<dyn std::error::Error + Send + Sync>> {
+    let (mut child, keep_temp_file) =
+        spawn_script(script, shebang, child_umask, Stdio::piped).await?;
 
     // Get handles to stdin, stdout, stderr
     let mut stdin =
